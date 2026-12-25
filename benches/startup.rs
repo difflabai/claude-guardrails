@@ -3,7 +3,8 @@
 //! Run with: cargo bench
 
 use claude_guardrails::{Config, HookInput, SecurityEngine};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
+use std::hint::black_box;
 
 /// Benchmark creating the security engine
 fn bench_engine_creation(c: &mut Criterion) {
