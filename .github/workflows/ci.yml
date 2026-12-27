@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 env:
   CARGO_TERM_COLOR: always
@@ -79,7 +79,7 @@ jobs:
 
       - name: Check binary size
         run: |
-          SIZE=$(ls -l target/release/claude-guardrails | awk '{print $5}')
+          SIZE=$(wc -c < target/release/claude-guardrails)
           SIZE_MB=$(echo "scale=2; $SIZE / 1048576" | bc)
           echo "Binary size: ${SIZE_MB}MB"
           # Fail if larger than 5MB
