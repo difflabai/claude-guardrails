@@ -8,6 +8,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 use tree_sitter::{Node, Parser, Tree};
 
+use crate::parser::word::{split_commands, Word};
+use crate::parser::wrapper::{resolve, Resolved};
+
 /// Shell interpreters that are dangerous when used as pipe targets
 static SHELL_INTERPRETERS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     [
@@ -102,6 +105,13 @@ pub struct CommandAnalysis {
     /// in one compound segment and a local data→interpreter pipe in another don't
     /// combine into a false deny. This is the flag the RCE rule keys on.
     pub has_remote_source_to_interpreter: bool,
+    /// Whether some pipeline feeds remote content to a program the text does not name
+    /// (`curl … | "$INTERPRETER"`), so it cannot be shown not to be an interpreter.
+    pub has_remote_source_to_unknown: bool,
+    /// Each pipeline as the programs its stages run, with quoting and wrappers looked through:
+    /// `curl | python3 | cat` for `curl … | env -S 'python3 -u' | cat`. The text rules for a
+    /// fetch piped to a shell or Python run on these as well as on the command itself.
+    pub resolved_pipelines: Vec<String>,
     /// Byte ranges of quoted-string arguments and heredoc bodies that are DATA: they belong to a
     /// short allowlist of data-carrying commands (echo, printf, fleetmail, ...), contain no
     /// executing substitution, and sit in the known-safe shape (top-level statement, no output
@@ -129,13 +139,7 @@ pub struct NormalizedCommand {
 
 /// Parse and analyze a bash command using tree-sitter
 pub fn analyze_command(source: &str) -> CommandAnalysis {
-    let mut parser = Parser::new();
-
-    // Set the bash language
-    if parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .is_err()
-    {
+    let Some(tree) = parse(source) else {
         return CommandAnalysis {
             commands: vec![],
             has_dynamic_command: false,
@@ -143,30 +147,24 @@ pub fn analyze_command(source: &str) -> CommandAnalysis {
             has_pipe_to_interpreter: false,
             pipe_source_is_remote: false,
             has_remote_source_to_interpreter: false,
+            has_remote_source_to_unknown: false,
+            resolved_pipelines: vec![],
             data_arg_ranges: vec![],
             parsed: false,
-            error: Some("Failed to load tree-sitter-bash language".to_string()),
+            error: Some("Failed to parse command with tree-sitter-bash".to_string()),
         };
-    }
-
-    let tree = match parser.parse(source, None) {
-        Some(t) => t,
-        None => {
-            return CommandAnalysis {
-                commands: vec![],
-                has_dynamic_command: false,
-                has_pipe_to_shell: false,
-                has_pipe_to_interpreter: false,
-                pipe_source_is_remote: false,
-                has_remote_source_to_interpreter: false,
-                data_arg_ranges: vec![],
-                parsed: false,
-                error: Some("Failed to parse command".to_string()),
-            };
-        }
     };
 
     analyze_tree(&tree, source)
+}
+
+/// Parse `source` with the bash grammar.
+fn parse(source: &str) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .ok()?;
+    parser.parse(source, None)
 }
 
 /// Analyze the parsed AST tree
@@ -176,14 +174,20 @@ fn analyze_tree(tree: &Tree, source: &str) -> CommandAnalysis {
     // CRITICAL FIX: Check if the tree has parse errors
     // tree-sitter can return a partial tree with errors, which might miss dangerous patterns
     // If there are errors, mark as not parsed to trigger fallback regex checks
+    // The pipelines are still read, from the text: a glob or brace list as the program name
+    // (`curl … | {ruby,-}`) is itself something the grammar rejects
     if root.has_error() {
+        let mut flags = PipeFlags::default();
+        check_text_pipelines(source, 0, &mut flags);
         return CommandAnalysis {
             commands: vec![],
             has_dynamic_command: false,
-            has_pipe_to_shell: false,
-            has_pipe_to_interpreter: false,
-            pipe_source_is_remote: false,
-            has_remote_source_to_interpreter: false,
+            has_pipe_to_shell: flags.pipe_to_shell,
+            has_pipe_to_interpreter: flags.pipe_to_interpreter,
+            pipe_source_is_remote: flags.source_is_remote,
+            has_remote_source_to_interpreter: flags.remote_source_to_interpreter,
+            has_remote_source_to_unknown: flags.remote_source_to_unknown,
+            resolved_pipelines: flags.resolved_pipelines,
             data_arg_ranges: vec![],
             parsed: false,
             error: Some("AST contains parse errors - using fallback".to_string()),
@@ -199,6 +203,7 @@ fn analyze_tree(tree: &Tree, source: &str) -> CommandAnalysis {
 
     // Check for pipe to shell patterns
     check_pipelines(&root, source, &mut flags);
+    check_resolved_pipelines(&root, source, 0, &mut HashSet::new(), &mut flags);
 
     let mut data_arg_ranges = Vec::new();
     collect_data_arg_ranges(&root, source, &mut data_arg_ranges);
@@ -210,6 +215,8 @@ fn analyze_tree(tree: &Tree, source: &str) -> CommandAnalysis {
         has_pipe_to_interpreter: flags.pipe_to_interpreter,
         pipe_source_is_remote: flags.source_is_remote,
         has_remote_source_to_interpreter: flags.remote_source_to_interpreter,
+        has_remote_source_to_unknown: flags.remote_source_to_unknown,
+        resolved_pipelines: flags.resolved_pipelines,
         data_arg_ranges,
         parsed: true,
         error: None,
@@ -227,6 +234,10 @@ struct PipeFlags {
     source_is_remote: bool,
     /// Some SINGLE pipeline is remote-sourced AND interpreter-sunk (RCE).
     remote_source_to_interpreter: bool,
+    /// Some pipeline feeds remote content to a program that cannot be named.
+    remote_source_to_unknown: bool,
+    /// See [`CommandAnalysis::resolved_pipelines`].
+    resolved_pipelines: Vec<String>,
 }
 
 /// Recursively collect all commands from the AST
@@ -688,6 +699,301 @@ fn check_pipelines(node: &Node, source: &str, flags: &mut PipeFlags) {
     for child in node.children(&mut cursor) {
         check_pipelines(&child, source, flags);
     }
+}
+
+/// Shells nested deeper than this (`bash -c "bash -c …"`) are not read.
+const MAX_SCRIPT_DEPTH: u8 = 3;
+
+/// A nested script longer than this is read as text. The walks over a syntax tree recurse, and a
+/// stack overflow would leave the whole command unchecked.
+const MAX_PARSED_SCRIPT: usize = 16 * 1024;
+
+/// One stage of a pipeline.
+struct Stage {
+    /// The words of its command. None for a group, a loop or another compound command, which is
+    /// not judged as a stage.
+    words: Option<Vec<Word>>,
+    /// Has a redirect of its own (`a 2>/dev/null | b`). The grammar makes `a | b 2>f` a pipeline
+    /// inside `a | b 2>f | c`, so `b` counts as the end of one.
+    redirected: bool,
+}
+
+/// Judge pipelines by the programs their stages really run. [`check_pipelines`] goes by the
+/// words as written; this adds what it cannot see and takes nothing back: names hidden by
+/// quoting or a wrapper, stages with a redirect of their own, and scripts given to `bash -c` or
+/// `eval`. `seen` holds the nodes that were already judged as part of a pipeline around them.
+fn check_resolved_pipelines(
+    node: &Node,
+    source: &str,
+    depth: u8,
+    seen: &mut HashSet<usize>,
+    flags: &mut PipeFlags,
+) {
+    let runs_something = matches!(
+        node.kind(),
+        "command" | "pipeline" | "redirected_statement" | "negated_command"
+    );
+    if runs_something && !seen.contains(&node.id()) {
+        let mut stages = Vec::new();
+        collect_stages(node, source, seen, &mut stages);
+        check_stages(stages, depth, flags);
+    }
+    for (child, _) in children_with_fields(node) {
+        check_resolved_pipelines(&child, source, depth, seen, flags);
+    }
+}
+
+fn children_with_fields<'a>(node: &Node<'a>) -> Vec<(Node<'a>, Option<&'a str>)> {
+    let mut children = Vec::new();
+    let mut cursor = node.walk();
+    let mut more = cursor.goto_first_child();
+    while more {
+        children.push((cursor.node(), cursor.field_name()));
+        more = cursor.goto_next_sibling();
+    }
+    children
+}
+
+/// The stages of the pipeline at `node`, in order, however the grammar nests them.
+fn collect_stages(node: &Node, source: &str, seen: &mut HashSet<usize>, stages: &mut Vec<Stage>) {
+    seen.insert(node.id());
+    let children = children_with_fields(node);
+    match node.kind() {
+        "command" => stages.push(Stage {
+            words: Some(words_in_fields(node, source, &["name", "argument"])),
+            redirected: false,
+        }),
+        "pipeline" | "negated_command" => {
+            for (child, _) in children {
+                if child.is_named() && child.kind() != "comment" {
+                    collect_stages(&child, source, seen, stages);
+                }
+            }
+        }
+        // `a && b 2>f | c` parses as a list piped to `c`, but only `b` is. After a heredoc it is
+        // the other way round: in `a <<EOF | b && c` the list `b && c` is piped to, but only `b`
+        // reads the pipe.
+        "list" => {
+            let end = if stages.is_empty() {
+                children.last()
+            } else {
+                children.first()
+            };
+            if let Some((end, _)) = end {
+                collect_stages(end, source, seen, stages);
+            }
+        }
+        "redirected_statement" => {
+            for (child, field) in &children {
+                if *field == Some("body") {
+                    collect_stages(child, source, seen, stages);
+                } else if let Some(words) = stages.last_mut().and_then(|s| s.words.as_mut()) {
+                    words.extend(words_after_redirect(child, source));
+                }
+            }
+            if let Some(last) = stages.last_mut() {
+                last.redirected = true;
+            }
+            // `a <<EOF | b`: the rest of the pipeline is inside the heredoc
+            for (heredoc, _) in &children {
+                if heredoc.kind() != "heredoc_redirect" {
+                    continue;
+                }
+                for (rest, field) in children_with_fields(heredoc) {
+                    if rest.kind() == "pipeline" && field != Some("right") {
+                        collect_stages(&rest, source, seen, stages);
+                    }
+                }
+            }
+        }
+        _ => stages.push(Stage {
+            words: None,
+            redirected: false,
+        }),
+    }
+}
+
+/// The shell words among the children of `node` that sit in one of `fields`.
+fn words_in_fields(node: &Node, source: &str, fields: &[&str]) -> Vec<Word> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (child, field) in children_with_fields(node) {
+        if !field.is_some_and(|f| fields.contains(&f)) {
+            continue;
+        }
+        let range = child.byte_range();
+        match ranges.last_mut() {
+            // nodes with nothing between them are one word (`$"loc"` as an argument), and the
+            // shell drops a backslash-newline before it splits words
+            Some(last) if source[last.end..range.start].replace("\\\n", "").is_empty() => {
+                last.end = range.end
+            }
+            _ => ranges.push(range),
+        }
+    }
+    ranges
+        .into_iter()
+        .map(|r| Word::parse(&source[r]))
+        .collect()
+}
+
+/// The words the grammar files under a redirect though they belong to the command:
+/// `ruby -` in `command 2>log ruby -`.
+fn words_after_redirect(redirect: &Node, source: &str) -> Vec<Word> {
+    let children = children_with_fields(redirect);
+    match redirect.kind() {
+        "file_redirect" => {
+            // the first word is the target, except after `2>&-`
+            let closes = children
+                .iter()
+                .any(|(c, _)| matches!(c.kind(), ">&-" | "<&-"));
+            let words = words_in_fields(redirect, source, &["destination"]);
+            words.into_iter().skip(usize::from(!closes)).collect()
+        }
+        "heredoc_redirect" => {
+            let mut words = words_in_fields(redirect, source, &["argument"]);
+            for (child, _) in children {
+                if child.kind() == "file_redirect" {
+                    words.extend(words_after_redirect(&child, source));
+                }
+            }
+            words
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Judge one pipeline.
+fn check_stages(stages: Vec<Stage>, depth: u8, flags: &mut PipeFlags) {
+    let count = stages.len();
+    let mut from_remote = false; // the first stage fetches
+    let mut fetched = false; // some stage so far fetches
+    let mut programs = Vec::new();
+    for (i, stage) in stages.into_iter().enumerate() {
+        let Some(words) = stage.words else {
+            programs.push("()".to_string());
+            continue;
+        };
+        let run = resolve(words);
+        let script = script_of(&run);
+        // what the script runs, for `bash -c 'curl …' | ruby` and `curl … | eval ruby`
+        let inner: Vec<Resolved> = script.as_deref().map_or(Vec::new(), |s| {
+            let mut runs: Vec<_> = split_commands(s)
+                .into_iter()
+                .map(|c| resolve(c.words))
+                .collect();
+            // an `eval` inside is not followed
+            for run in runs.iter_mut().filter(|r| r.names == ["eval"]) {
+                run.unknown = true;
+            }
+            runs
+        });
+        let evaluates = run.names == ["eval"];
+        let reads_input = || std::iter::once(&run).chain(inner.iter().filter(|_| evaluates));
+
+        if i > 0 {
+            flags.remote_source_to_unknown |= fetched && reads_input().any(|r| r.unknown);
+        }
+        if i > 0 && (stage.redirected || i + 1 == count) {
+            let to_shell = reads_input().any(|r| r.names.iter().any(|n| is_shell(n)));
+            let to_interpreter =
+                reads_input().any(|r| r.names.iter().any(|n| is_script_interpreter(n)));
+            flags.pipe_to_shell |= to_shell;
+            flags.pipe_to_interpreter |= to_interpreter;
+            flags.remote_source_to_interpreter |= from_remote && (to_shell || to_interpreter);
+        }
+        let mut names = run.names.iter().chain(inner.iter().flat_map(|r| &r.names));
+        if names.any(|n| REMOTE_FETCHERS.contains(n.as_str())) {
+            fetched = true;
+            from_remote |= i == 0;
+        }
+        let program = run
+            .names
+            .iter()
+            .find(|n| is_shell(n) || is_script_interpreter(n))
+            .or(run.names.first());
+        programs.push(program.map_or("?".to_string(), |n| n.replace(char::is_control, "?")));
+
+        if let Some(script) = script.filter(|_| depth < MAX_SCRIPT_DEPTH) {
+            check_nested_script(&script, depth + 1, flags);
+        }
+    }
+    if count > 1 {
+        flags.source_is_remote |= from_remote;
+        flags.resolved_pipelines.push(programs.join(" | "));
+    }
+}
+
+/// The script that `run` is given when it is `bash -c '…'` or `eval '…'`.
+fn script_of(run: &Resolved) -> Option<String> {
+    let [name] = run.names.as_slice() else {
+        return None;
+    };
+    if name == "eval" {
+        let words: Vec<_> = run.args.iter().map(Word::as_script).collect();
+        return Some(words.join(" "));
+    }
+    if !is_shell(name) {
+        return None;
+    }
+    let is_option = |w: &Word| w.text.starts_with('-');
+    let mut args = run
+        .args
+        .iter()
+        .skip_while(|w| !(is_option(w) && !w.text.starts_with("--") && w.text.contains('c')));
+    args.find(|w| !is_option(w)).map(Word::as_script)
+}
+
+/// Judge the pipelines of a script inside the command.
+fn check_nested_script(script: &str, depth: u8, flags: &mut PipeFlags) {
+    let mut inner = PipeFlags::default();
+    let tree = (script.len() <= MAX_PARSED_SCRIPT).then(|| parse(script));
+    match tree.flatten().filter(|t| !t.root_node().has_error()) {
+        Some(tree) => {
+            check_pipelines(&tree.root_node(), script, &mut inner);
+            check_resolved_pipelines(
+                &tree.root_node(),
+                script,
+                depth,
+                &mut HashSet::new(),
+                &mut inner,
+            );
+        }
+        None => check_text_pipelines(script, depth, &mut inner),
+    }
+    // only what involves a fetch: a local pipe to a shell inside `bash -c` is not a finding
+    flags.remote_source_to_interpreter |= inner.remote_source_to_interpreter;
+    flags.remote_source_to_unknown |= inner.remote_source_to_unknown;
+    flags
+        .resolved_pipelines
+        .append(&mut inner.resolved_pipelines);
+}
+
+/// [`check_resolved_pipelines`] for text the grammar cannot parse.
+fn check_text_pipelines(source: &str, depth: u8, flags: &mut PipeFlags) {
+    let mut stages = Vec::new();
+    for command in split_commands(source) {
+        if !command.piped {
+            check_stages(std::mem::take(&mut stages), depth, flags);
+        }
+        stages.push(Stage {
+            words: Some(command.words),
+            redirected: false,
+        });
+    }
+    check_stages(stages, depth, flags);
+}
+
+/// `python3.12` and `bash-5.2` are `python` and `bash`.
+fn without_version(name: &str) -> &str {
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-'))
+}
+
+fn is_shell(name: &str) -> bool {
+    SHELL_INTERPRETERS.contains(without_version(name))
+}
+
+fn is_script_interpreter(name: &str) -> bool {
+    SCRIPT_INTERPRETERS.contains(without_version(name))
 }
 
 /// Whether a command is (or wraps, via sudo/env/timeout/…) a remote fetcher.
