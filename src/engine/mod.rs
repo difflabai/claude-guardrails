@@ -9,6 +9,8 @@ pub mod selfprotect;
 
 #[cfg(test)]
 mod destructive_tests;
+#[cfg(test)]
+mod interpreter_tests;
 
 use crate::allowonce::AllowOnceStore;
 use crate::config::{Config, SafetyLevel};

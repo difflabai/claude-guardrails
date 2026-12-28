@@ -70,7 +70,14 @@ pub fn check_command(
     // If AST parsing failed, fall back to regex-based checks
     // (but still perform basic checks)
     if !analysis.parsed {
-        return check_command_fallback(command, config, safety_level, bash_rules, exfil_rules);
+        return check_command_fallback(
+            command,
+            &analysis,
+            config,
+            safety_level,
+            bash_rules,
+            exfil_rules,
+        );
     }
 
     // 2. Check for dynamic command execution (variable/substitution in command position)
@@ -83,25 +90,9 @@ pub fn check_command(
         );
     }
 
-    // 3. Check for pipe to shell interpreter
-    if config.bash.block_pipe_to_shell && analysis.has_pipe_to_shell {
-        return Decision::deny(
-            "pipe-to-shell",
-            "Piping to shell interpreter is blocked for security",
-        );
-    }
-
-    // 4. Check for pipe to script interpreter (python, ruby, etc.)
-    // Only block when the pipe SOURCE is remote content (curl … | python3 = RCE).
-    // A local source feeding an interpreter (fleetops state show | python3 -c '…')
-    // is ordinary data processing and must not be blocked — this was the single
-    // largest false-positive class in v1. Genuinely dangerous inline code
-    // (python -c '…os.system…') is still caught by its own content rule.
-    if config.bash.block_pipe_to_shell && analysis.has_remote_source_to_interpreter {
-        return Decision::deny(
-            "pipe-remote-to-interpreter",
-            "Piping remote content to a script interpreter (RCE risk)",
-        );
+    // 3. and 4. Check for pipes to a shell or script interpreter
+    if let Some(decision) = pipe_decision(&analysis, config, safety_level, bash_rules) {
+        return decision;
     }
 
     // 5. Check for environment hijacking (this uses regex but on full command)
@@ -245,10 +236,66 @@ pub fn check_command(
     Decision::allow("passed all checks")
 }
 
+/// Check what the analysis found about pipes, when `block_pipe_to_shell` is on.
+fn pipe_decision(
+    analysis: &ast::CommandAnalysis,
+    config: &Config,
+    safety_level: SafetyLevel,
+    bash_rules: &RegexSet,
+) -> Option<Decision> {
+    if !config.bash.block_pipe_to_shell {
+        return None;
+    }
+
+    if analysis.has_pipe_to_shell {
+        return Some(Decision::deny(
+            "pipe-to-shell",
+            "Piping to shell interpreter is blocked for security",
+        ));
+    }
+
+    // Script interpreters (python, ruby, etc.): only block when the pipe SOURCE is remote
+    // content (curl … | python3 = RCE).
+    // A local source feeding an interpreter (fleetops state show | python3 -c '…')
+    // is ordinary data processing and must not be blocked — this was the single
+    // largest false-positive class in v1. Genuinely dangerous inline code
+    // (python -c '…os.system…') is still caught by its own content rule.
+    if analysis.has_remote_source_to_interpreter {
+        return Some(Decision::deny(
+            "pipe-remote-to-interpreter",
+            "Piping remote content to a script interpreter (RCE risk)",
+        ));
+    }
+
+    // A program the text does not name may be an interpreter. That is only decided against the
+    // command when the source is remote: `cat data.json | "$SCRIPT"` stays allowed.
+    if analysis.has_remote_source_to_unknown {
+        return Some(Decision::deny(
+            "pipe-remote-to-interpreter",
+            "Piping remote content to a program this check cannot identify (a variable, \
+             substitution or glob as the program name), which may be an interpreter (RCE risk). \
+             Fix: write the program name literally.",
+        ));
+    }
+
+    // The curl-pipe-* rules at the active level, on the programs that really run
+    analysis.resolved_pipelines.iter().find_map(|pipeline| {
+        check_against_rules(
+            pipeline,
+            safety_level,
+            bash_rules,
+            &config.fleet.trusted_generators,
+            &config.packs.disabled,
+            RuleSelect::All,
+        )
+    })
+}
+
 /// Fallback checking when AST parsing fails
-/// Uses regex-based detection only
+/// Uses regex-based detection, and pipelines read without a syntax tree
 fn check_command_fallback(
     command: &str,
+    analysis: &ast::CommandAnalysis,
     config: &Config,
     safety_level: SafetyLevel,
     bash_rules: &RegexSet,
@@ -271,6 +318,10 @@ fn check_command_fallback(
             "pipe-to-shell",
             "Piping to shell interpreter is blocked for security",
         );
+    }
+
+    if let Some(decision) = pipe_decision(analysis, config, safety_level, bash_rules) {
+        return decision;
     }
 
     // Check for environment hijacking

